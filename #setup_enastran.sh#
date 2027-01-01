@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd ~
+rm -rf eNASTRAN-95
+cp -a dNASTRAN-95 eNASTRAN-95
+rm -f eNASTRAN-95/64bit-linux.patch
+cd ~/eNASTRAN-95
+
+# 1. Create scripts/configure_mem.sh (sizes LENOPC to 50% of host RAM, up to 2B words = 8.0 GB)
+mkdir -p scripts
+cat > scripts/configure_mem.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+NASTRN_F="$ROOT_DIR/mds/nastrn.f"
+
+if [[ ! -f "$NASTRN_F" ]]; then
+  echo "Error: $NASTRN_F not found." >&2
+  exit 1
+fi
+
+if [[ -r /proc/meminfo ]]; then
+  MEM_KIB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+elif command -v sysctl >/dev/null 2>&1; then
+  MEM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 8589934592)
+  MEM_KIB=$((MEM_BYTES / 1024))
+else
+  MEM_KIB=$((8 * 1024 * 1024))
+fi
+
+if [[ -n "${MAX_WORDS:-}" ]]; then
+  TARGET_WORDS="$MAX_WORDS"
+else
+  TARGET_WORDS=$((MEM_KIB * 128))
+  MIN_WORDS=100000000
+  MAX_CAP=2000000000
+  (( TARGET_WORDS < MIN_WORDS )) && TARGET_WORDS=$MIN_WORDS
+  (( TARGET_WORDS > MAX_CAP ))   && TARGET_WORDS=$MAX_CAP
+fi
+
+CURRENT_WORDS=$(awk -F'[()]' '/COMMON \/ ZZZZZZ \/ IZ\(/ {print $2; exit}' "$NASTRN_F")
+if [[ "$CURRENT_WORDS" != "$TARGET_WORDS" ]]; then
+  sed -i -E \
+    -e "s/(COMMON \/ ZZZZZZ \/ IZ\()[0-9]+(\))/\1${TARGET_WORDS}\2/" \
+    -e "s/(LENOPC = )[0-9]+/\1${TARGET_WORDS}/" \
+    "$NASTRN_F"
+  echo "Configured NASTRAN-95 workspace: LENOPC = ${TARGET_WORDS} words ($((TARGET_WORDS * 4 / 1048576)) MB) [Host RAM: $((MEM_KIB / 1024)) MB]"
+else
+  echo "NASTRAN-95 workspace already set: LENOPC = ${TARGET_WORDS} words ($((TARGET_WORDS * 4 / 1048576)) MB)"
+fi
+EOF
+chmod +x scripts/configure_mem.sh
+
+# 2. Patch mds/nastrn.f (50/50 self-sizing split), mds/gnfiat.f (2B-block FCB limit), and Makefiles
+python3 - <<'EOF'
+import pathlib
+
+p_nas = pathlib.Path("mds/nastrn.f")
+src = p_nas.read_text()
+old_block = """      CALL GETENV ( 'DBMEM', VALUE )
+      READ ( VALUE, * ) IDBLEN
+      CALL GETENV ( 'OCMEM', VALUE )
+      READ ( VALUE, * ) IOCMEM
+      IF ( IOCMEM .LE. LENOPC ) GO TO 10
+      PRINT *,' LARGEST VALUE FOR OPEN CORE ALLOWED IS:',LENOPC
+      CALL MESAGE ( -61, 0, 0 )
+10    IF ( IDBLEN .NE. 0 ) IDBLEN = LENOPC - IOCMEM"""
+
+new_block = """C     ==================================================================
+C     MEMORY PARTITIONING (OPEN CORE 'OCMEM' + IN-MEMORY DB 'DBMEM')
+C     By default, 50% of LENOPC is assigned to Open Core and 50% to the
+C     GINO In-Memory Database. Override via OCMEM / DBMEM env vars.
+C     ==================================================================
+      IOCMEM = 0
+      IDBLEN = 0
+      VALUE  = ' '
+      CALL GETENV ( 'OCMEM', VALUE )
+      IF ( VALUE .NE. ' ' ) READ ( VALUE, *, ERR=5, END=5 ) IOCMEM
+    5 VALUE  = ' '
+      CALL GETENV ( 'DBMEM', VALUE )
+      IF ( VALUE .NE. ' ' ) READ ( VALUE, *, ERR=6, END=6 ) IDBLEN
+    6 CONTINUE
+      IF ( IOCMEM .LE. 0 .AND. IDBLEN .LE. 0 ) THEN
+        IOCMEM = LENOPC / 2
+        IDBLEN = LENOPC - IOCMEM
+      ELSE IF ( IOCMEM .LE. 0 ) THEN
+        IF ( IDBLEN .GE. LENOPC ) IDBLEN = LENOPC / 2
+        IOCMEM = LENOPC - IDBLEN
+      ELSE IF ( IDBLEN .LE. 0 ) THEN
+        IF ( IOCMEM .GE. LENOPC ) IOCMEM = LENOPC / 2
+        IDBLEN = LENOPC - IOCMEM
+      END IF
+      IF ( IOCMEM + IDBLEN .GT. LENOPC ) THEN
+        WRITE (*,'(A,I12,A)') ' NOTE: Scaling OCMEM+DBMEM to fit LENOPC =',
+     &                        LENOPC, ' words.'
+        IOCMEM = INT( ( DBLE(IOCMEM) / DBLE(IOCMEM + IDBLEN) ) * LENOPC )
+        IDBLEN = LENOPC - IOCMEM
+      END IF
+10    CONTINUE"""
+
+if old_block in src:
+    src = src.replace(old_block, new_block, 1)
+p_nas.write_text(src)
+
+p_gnf = pathlib.Path("mds/gnfiat.f")
+p_gnf.write_text(p_gnf.read_text().replace("FCB( 7,I ) = 20000000", "FCB( 7,I ) = 2000000000", 1))
+
+p_mds = pathlib.Path("mds/Makefile")
+s_mds = p_mds.read_text()
+if "-mcmodel=medium" not in s_mds:
+    s_mds = s_mds.replace("-fno-automatic", "-fno-automatic -mcmodel=medium")
+if "configure_mem.sh" not in s_mds:
+    hook = "nastrn.$(OBJEXT): $(top_srcdir)/scripts/configure_mem.sh\n\t@$(top_srcdir)/scripts/configure_mem.sh\n\n"
+    s_mds = s_mds.replace("$(PROGRAMS): $(nastran_OBJECTS)", hook + "$(PROGRAMS): $(nastran_OBJECTS)", 1)
+p_mds.write_text(s_mds)
+
+p_top = pathlib.Path("Makefile")
+s_top = p_top.read_text()
+if "configure_mem.sh" not in s_top:
+    s_top = s_top.replace("all: all-recursive", "all:\n\t@$(srcdir)/scripts/configure_mem.sh\n\t$(MAKE) all-recursive", 1)
+    p_top.write_text(s_top)
+EOF
+cat > bin/nastran.sh <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+
+DEBUG_MODE=false
+REBUILD_MODE=false
+REBUILD_WORDS=""
+INPUT_FILE=""
+OPTP_FILE="${OPTPNM:-none}"
+DICT_IN=""
+
+SCRIPT_PATH="$(readlink -f "$0")"
+NASTHOME="$(dirname "$(dirname "$SCRIPT_PATH")")"
+if [[ ! -d "$NASTHOME/mds" && -d "$HOME/eNASTRAN-95/mds" ]]; then
+  NASTHOME="$HOME/eNASTRAN-95"
+fi
+
+usage() {
+  cat <<USAGE
+Usage: $(basename "$0") [options] <input_file.inp>
+       $(basename "$0") --rebuild [MAX_WORDS]
+
+Options:
+  -o, --optp <file.nptp>    Old Problem Tape (OPTP) for restart runs
+  -r, --rscards <file.dic>  Restart dictionary file to link as RSCARDS
+  -d, --debug               Launch NASTRAN inside gdb
+      --rebuild [MAX_WORDS] Verify gfortran/make, resize LENOPC for host RAM
+                            (or MAX_WORDS), rebuild, and install
+  -h, --help                Show this help message
+USAGE
+}
+
+check_build_deps() {
+  local missing=()
+  command -v make >/dev/null 2>&1 || missing+=("make")
+  if ! command -v gfortran >/dev/null 2>&1 && ! command -v f77 >/dev/null 2>&1; then
+    missing+=("gfortran")
+  fi
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "ERROR: Missing required build tools: ${missing[*]}" >&2
+    echo "Install with: sudo apt-get update && sudo apt-get install -y build-essential gfortran" >&2
+    exit 10
+  fi
+}
+
+rebuild_solver() {
+  check_build_deps
+  if [[ ! -d "$NASTHOME/mds" ]]; then
+    echo "ERROR: Source tree not found at $NASTHOME. Cannot rebuild." >&2
+    exit 11
+  fi
+  echo "=== Rebuilding eNASTRAN-95 in $NASTHOME ==="
+  if [[ -n "$REBUILD_WORDS" ]]; then
+    MAX_WORDS="$REBUILD_WORDS" "$NASTHOME/scripts/configure_mem.sh"
+  else
+    "$NASTHOME/scripts/configure_mem.sh"
+  fi
+  make -C "$NASTHOME" || exit 12
+  if [[ -w "/usr/local/bin" ]]; then
+    make -C "$NASTHOME" install
+    cp -a "$NASTHOME/bin/nastran.sh" /usr/local/bin/nastran.sh
+  else
+    echo "Installing to /usr/local/bin (sudo required)..."
+    sudo make -C "$NASTHOME" install
+    sudo cp -a "$NASTHOME/bin/nastran.sh" /usr/local/bin/nastran.sh
+  fi
+  echo "=== Rebuild & install complete ==="
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -d|--debug) DEBUG_MODE=true; shift ;;
+    -o|--optp) OPTP_FILE="$2"; shift 2 ;;
+    -r|--rscards) DICT_IN="$2"; shift 2 ;;
+    --rebuild)
+      REBUILD_MODE=true
+      if [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]]; then
+        REBUILD_WORDS="$2"; shift 2
+      else
+        shift
+      fi ;;
+    -h|--help) usage; exit 0 ;;
+    -*) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *)
+      [[ -n "$INPUT_FILE" ]] && { echo "Error: Pass only one input file." >&2; exit 2; }
+      INPUT_FILE="$1"; shift ;;
+  esac
+done
+
+if [[ "$REBUILD_MODE" == true ]]; then
+  rebuild_solver
+  [[ -z "$INPUT_FILE" ]] && exit 0
+fi
+
+[[ -z "$INPUT_FILE" ]] && { usage >&2; exit 1; }
+[[ ! -f "$INPUT_FILE" ]] && { echo "Error: Input file not found: $INPUT_FILE" >&2; exit 3; }
+
+INPUT_ABS="$(readlink -f "$INPUT_FILE")"
+INPUT_DIR="$(dirname "$INPUT_ABS")"
+FILE_NAME="$(basename "$INPUT_ABS")"
+BASE_NAME="${FILE_NAME%.*}"
+EOF

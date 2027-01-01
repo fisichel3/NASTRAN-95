@@ -1,0 +1,49 @@
+diff --git a/mis/xrgdfm.f b/mis/xrgdfm.f
+index 36d68d5..9667d3d 100644
+--- a/mis/xrgdfm.f
++++ b/mis/xrgdfm.f
+@@ -156,6 +156,8 @@ C
+       DIMENSION       IOUTBF(200)
+       COMMON /ALTRXX/ ALTFIL, NEWALT
+       CHARACTER       UFM*23
++      CHARACTER*80    RECBU1, RECBU2
++      INTEGER         M, CHIDX
+       COMMON /XMSSG / UFM
+       COMMON /XRGDXX/ IRESTR, NSUBST, IPHASE, ICOL   , NUMBER, ITYPE  ,
+      1                ISTATE, IERROR, NUM(2), IND    , NUMENT         ,
+@@ -271,8 +273,15 @@ C
+       CALL RFOPEN (MEMBER,LU)
+       IGNORE = 0
+       IF (LU .EQ. 0) GO TO 790
+-      READ (LU,305,ERR=720,END=730) RECORD
++C     READ (LU,305,ERR=720,END=730) RECORD
++      CHIDX = 1
++      READ (LU,'(A80)',ERR=720,END=730) RECBU1
++      DO 289 M = 1, 20
++      READ (RECBU1(CHIDX:CHIDX+3), '(A4)') RECORD(M)
++      CHIDX = CHIDX + 4
++ 289  CONTINUE
+  305  FORMAT (20A4)
++
+ C
+ C     BLANK OUT THE 19TH AND 20TH WORDS AS THEY
+ C     MAY CONTAIN SEQUENCE INFORMATION
+@@ -286,8 +295,16 @@ C     FILE - 7/90)
+ C
+       IF (RECORD(3) .EQ. ASTERS) GO TO 310
+       IF (                           RECORD(2).NE.IDATE(3)) GO TO 770
+- 310  READ (LU,305,ERR=720,END=730) RECORD
+-C
++C 310  READ (LU,305,ERR=720,END=730) RECORD
++ 310  CONTINUE
++      CHIDX = 1
++      READ (LU,'(A80)',ERR=720,END=730) RECBU2
++      DO 313 M = 1, 20
++      READ (RECBU2(CHIDX:CHIDX+3), '(A4)') RECORD(M)
++      CHIDX = CHIDX + 4
++ 313  CONTINUE
++
++C     
+ C     BLANK OUT THE 19TH AND 20TH WORDS AS THEY
+ C     MAY CONTAIN SEQUENCE INFORMATION
+ C

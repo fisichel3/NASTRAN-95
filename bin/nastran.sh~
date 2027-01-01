@@ -1,0 +1,91 @@
+#!/bin/bash
+
+# 1. INITIALIZE FLAG PARAMETERS
+DEBUG_MODE=false
+INPUT_FILE=""
+
+# 2. PARSE ARGUMENTS DYNAMICALLY
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -d|--debug)
+            DEBUG_MODE=true
+            shift
+            ;;
+        -*)
+            echo "Unknown option: $1"
+            echo "Usage: nast-run [-d|--debug] <input_file.inp>"
+            exit 2
+            ;;
+        *)
+            if [ -n "$INPUT_FILE" ]; then
+                echo "Error: You must pass an unique input file target."
+                exit 2
+            fi
+            INPUT_FILE="$1"
+            shift
+            ;;
+    esac
+done
+
+# 3. VERIFY REQUIRED INPUT FILE ARGUMENT
+if [ -z "$INPUT_FILE" ]; then
+    echo "Usage: nast-run [-d|--debug] <input_file.inp>"
+    exit 1
+fi
+
+if [ ! -f "$INPUT_FILE" ]; then
+    echo "passed argument must be a file"
+    exit 3
+fi
+
+# 4. CAPTURE STRING BASENAMES
+FILE_NAME=$(basename "$INPUT_FILE")
+BASE_NAME="${FILE_NAME%.*}"
+
+# 5. SET ENVIRONMENT HOME
+nasthome=$(dirname "$(dirname "$(readlink -f "$0")")")
+export RFDIR="$nasthome/rf"
+export DIRCTY="${TMPDIR:-/tmp}"
+
+# 6. FIXED RELATIVE DIRECTORIES 
+export PROJ="."
+export FT05="$INPUT_FILE"
+
+# Build all output variables using clean, local dot-slash paths
+export FT06="./$BASE_NAME.out"
+export LOGNM="./$BASE_NAME.log"
+export NPTPNM="./$BASE_NAME.nptp"
+export PLTNM="./$BASE_NAME.plt2"
+export PUNCHNM="./$BASE_NAME.pnh"
+export OUT11="./$BASE_NAME.out11"
+export IN12="./$BASE_NAME.plt"
+export FTN15="./$BASE_NAME.out15"
+
+if [ -z "$SOF1" ]; then
+    export SOF1="./$BASE_NAME.sof1"
+fi 
+export SOF2="./$BASE_NAME.sof2"
+
+export DICTNM="none"
+export FTN11="none"
+export FTN12="none"
+export FTN13="none"
+export FTN14="none"
+export FTN16="none"
+export FTN17="none"
+export FTN18="none"
+export FTN19="none"
+export FTN20="none"
+export FTN21="none"
+export FTN22="none"
+export FTN23="none"
+export DBMEM="14000000"
+export OCMEM="14000000"
+
+# 7. EXECUTE TARGET MATRIX (TOGGLED BY DEBUG FLAG)
+if [ "$DEBUG_MODE" = true ]; then
+    echo "🚀 Launching NASTRAN inside GDB..."
+    gdb --args /usr/local/bin/nastran "$INPUT_FILE"
+else
+    /usr/local/bin/nastran "$INPUT_FILE"
+fi
